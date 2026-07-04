@@ -22,8 +22,10 @@ from hermes_constants import get_hermes_home
 
 logger = logging.getLogger(__name__)
 
-_MAX_TAIL_MESSAGES = 24
-_MAX_CONTENT_CHARS = 4_000
+_MAX_TAIL_MESSAGES = 8
+_MAX_CONTENT_CHARS = 800
+_MAX_PROMPT_CHARS = 4_000
+_MAX_TOOL_SUMMARY_CHARS = 240
 _SECRET_ASSIGNMENT_RE = re.compile(
     r"(?i)\b([A-Z0-9_]*(?:API[_-]?KEY|TOKEN|SECRET|PASSWORD|PASS|CREDENTIAL|PRIVATE[_-]?KEY)[A-Z0-9_]*)\s*[:=]\s*([^\s\n]+)"
 )
@@ -61,12 +63,29 @@ def _json_safe(value: Any) -> Any:
 
 
 def _message_tail(messages: list[dict[str, Any]] | list[Any]) -> list[dict[str, Any]]:
-    """Return the redacted tail of the current conversation messages."""
+    """Return a tiny redacted tail of human-facing conversation messages.
+
+    Handoff is injected into the next session's system prompt, so it must stay
+    small.  Tool outputs are often the largest part of a session and are also
+    stale evidence; keep only a one-line handle that tells the next session what
+    to re-verify instead of replaying file contents, logs, or browser dumps.
+    """
     tail: list[dict[str, Any]] = []
     for raw in list(messages or [])[-_MAX_TAIL_MESSAGES:]:
         if isinstance(raw, dict):
             role = str(raw.get("role") or "unknown")
-            content = _json_safe(raw.get("content"))
+            if role == "tool":
+                tool_name = str(raw.get("name") or raw.get("tool_name") or "tool")
+                raw_content = raw.get("content")
+                raw_text = (
+                    raw_content if isinstance(raw_content, str) else str(raw_content)
+                )
+                raw_text = _redact_text(raw_text).replace("\n", " ").strip()
+                if len(raw_text) > _MAX_TOOL_SUMMARY_CHARS:
+                    raw_text = raw_text[:_MAX_TOOL_SUMMARY_CHARS] + "…"
+                content = f"[{tool_name}] output omitted from handoff; re-run or inspect source. Last line: {raw_text}"
+            else:
+                content = _json_safe(raw.get("content"))
             item: dict[str, Any] = {"role": role, "content": content}
             if raw.get("name"):
                 item["name"] = _json_safe(raw.get("name"))
@@ -148,7 +167,7 @@ def _render_markdown(payload: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def load_latest_context_handoff_prompt(*, max_chars: int = 12_000) -> str:
+def load_latest_context_handoff_prompt(*, max_chars: int = _MAX_PROMPT_CHARS) -> str:
     """Return the latest handoff markdown block for prompt injection, if present."""
     try:
         path = get_hermes_home() / "handoffs" / "latest.md"

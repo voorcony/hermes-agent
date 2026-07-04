@@ -50,9 +50,9 @@ def test_write_context_handoff_creates_json_and_markdown(tmp_path: Path, monkeyp
     assert payload["session_id"] == "sess-123"
     assert payload["approx_tokens"] == 123456
     assert payload["focus_topic"] == "auto handoff"
-    assert (
-        payload["messages_tail"][-1]["content"] == "SECRET_TOKEN=[REDACTED]\nall good"
-    )
+    assert "output omitted from handoff" in payload["messages_tail"][-1]["content"]
+    assert "SECRET_TOKEN=should-not-leak" not in payload["messages_tail"][-1]["content"]
+    assert "SECRET_TOKEN=[REDACTED]" in payload["messages_tail"][-1]["content"]
     assert payload["todo_snapshot"] == "TODO: keep going"
 
     markdown = result.markdown_path.read_text()
@@ -60,6 +60,7 @@ def test_write_context_handoff_creates_json_and_markdown(tmp_path: Path, monkeyp
     assert "pre_compression" in markdown
     assert "SECRET_TOKEN=should-not-leak" not in markdown
     assert "SECRET_TOKEN=[REDACTED]" in markdown
+    assert "output omitted from handoff" in markdown
 
 
 def test_write_context_handoff_uses_stable_latest_files(tmp_path: Path, monkeypatch):

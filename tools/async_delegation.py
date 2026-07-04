@@ -36,6 +36,7 @@ logic stays in one place.
 
 from __future__ import annotations
 
+import copy
 import logging
 import threading
 import time
@@ -44,6 +45,8 @@ import weakref
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures.thread import _worker
 from typing import Any, Callable, Dict, List, Optional
+
+from tools.delegation_summary import compact_result_entry, compact_result_entries
 
 logger = logging.getLogger(__name__)
 
@@ -137,14 +140,14 @@ def _prune_completed_locked() -> None:
     Caller must hold ``_records_lock``.
     """
     completed = [
-        (rid, r)
-        for rid, r in _records.items()
-        if r.get("status") != "running"
+        (rid, r) for rid, r in _records.items() if r.get("status") != "running"
     ]
     if len(completed) <= _MAX_RETAINED_COMPLETED:
         return
     # Oldest-first by completion time (fall back to dispatch time).
-    completed.sort(key=lambda kv: kv[1].get("completed_at") or kv[1].get("dispatched_at") or 0)
+    completed.sort(
+        key=lambda kv: kv[1].get("completed_at") or kv[1].get("dispatched_at") or 0
+    )
     for rid, _ in completed[: len(completed) - _MAX_RETAINED_COMPLETED]:
         _records.pop(rid, None)
 
@@ -209,9 +212,7 @@ def dispatch_async_delegation(
     # active_count() separately would let two concurrent dispatches (e.g.
     # from different gateway sessions) both pass the check and exceed the cap.
     with _records_lock:
-        running = sum(
-            1 for r in _records.values() if r.get("status") == "running"
-        )
+        running = sum(1 for r in _records.values() if r.get("status") == "running")
         if running >= max_async_children:
             return {
                 "status": "rejected",
@@ -258,7 +259,9 @@ def dispatch_async_delegation(
 
     logger.info(
         "Dispatched async delegation %s (session_key=%s): %s",
-        delegation_id, session_key or "<cli>", (goal or "")[:80],
+        delegation_id,
+        session_key or "<cli>",
+        (goal or "")[:80],
     )
     return {"status": "dispatched", "delegation_id": delegation_id}
 
@@ -293,12 +296,17 @@ def _push_completion_event(
         logger.error(
             "Async delegation %s finished but process_registry import failed; "
             "result lost: %s",
-            record.get("delegation_id"), exc,
+            record.get("delegation_id"),
+            exc,
         )
         return
 
-    summary = result.get("summary")
-    error = result.get("error")
+    result_for_event = copy.deepcopy(result) if isinstance(result, dict) else {}
+    compact_result_entry(
+        result_for_event, delegation_id=str(record.get("delegation_id") or "")
+    )
+    summary = result_for_event.get("summary")
+    error = result_for_event.get("error")
     dispatched_at = record.get("dispatched_at") or time.time()
     completed_at = record.get("completed_at") or time.time()
 
@@ -312,25 +320,28 @@ def _push_completion_event(
         "context": record.get("context"),
         "toolsets": record.get("toolsets"),
         "role": record.get("role"),
-        "model": result.get("model") or record.get("model"),
+        "model": result_for_event.get("model") or record.get("model"),
         "status": status,
         "summary": summary,
         "error": error,
-        "api_calls": result.get("api_calls", 0),
-        "duration_seconds": result.get(
+        "api_calls": result_for_event.get("api_calls", 0),
+        "duration_seconds": result_for_event.get(
             "duration_seconds", round(completed_at - dispatched_at, 2)
         ),
         "dispatched_at": dispatched_at,
         "completed_at": completed_at,
-        "exit_reason": result.get("exit_reason"),
+        "exit_reason": result_for_event.get("exit_reason"),
     }
+    for _key in ("summary_compacted", "summary_original_chars", "summary_full_path"):
+        if _key in result_for_event:
+            evt[_key] = result_for_event[_key]
     try:
         process_registry.completion_queue.put(evt)
     except Exception as exc:  # pragma: no cover
         logger.error(
-            "Async delegation %s: failed to enqueue completion event; "
-            "result lost: %s",
-            record.get("delegation_id"), exc,
+            "Async delegation %s: failed to enqueue completion event; result lost: %s",
+            record.get("delegation_id"),
+            exc,
         )
 
 
@@ -371,7 +382,9 @@ def dispatch_async_delegation_batch(
     n = len(goals)
     # A combined goal label for status listings / the completion header.
     combined_goal = (
-        goals[0] if n == 1 else f"{n} parallel subagents: " + "; ".join(g[:40] for g in goals)
+        goals[0]
+        if n == 1
+        else f"{n} parallel subagents: " + "; ".join(g[:40] for g in goals)
     )
     record: Dict[str, Any] = {
         "delegation_id": delegation_id,
@@ -389,9 +402,7 @@ def dispatch_async_delegation_batch(
         "is_batch": True,
     }
     with _records_lock:
-        running = sum(
-            1 for r in _records.values() if r.get("status") == "running"
-        )
+        running = sum(1 for r in _records.values() if r.get("status") == "running")
         if running >= max_async_children:
             return {
                 "status": "rejected",
@@ -414,8 +425,7 @@ def dispatch_async_delegation_batch(
             # Batch status: completed unless every child errored/was interrupted.
             child_results = combined.get("results") or []
             if child_results and all(
-                (r.get("status") not in ("completed", "success"))
-                for r in child_results
+                (r.get("status") not in ("completed", "success")) for r in child_results
             ):
                 status = "error"
             else:
@@ -443,14 +453,14 @@ def dispatch_async_delegation_batch(
 
     logger.info(
         "Dispatched async delegation batch %s (%d task(s), session_key=%s)",
-        delegation_id, n, session_key or "<cli>",
+        delegation_id,
+        n,
+        session_key or "<cli>",
     )
     return {"status": "dispatched", "delegation_id": delegation_id}
 
 
-def _finalize_batch(
-    delegation_id: str, combined: Dict[str, Any], status: str
-) -> None:
+def _finalize_batch(delegation_id: str, combined: Dict[str, Any], status: str) -> None:
     """Mark a batch record complete and push ONE combined completion event."""
     with _records_lock:
         record = _records.get(delegation_id)
@@ -468,12 +478,18 @@ def _finalize_batch(
         logger.error(
             "Async delegation batch %s finished but process_registry import "
             "failed; result lost: %s",
-            delegation_id, exc,
+            delegation_id,
+            exc,
         )
         return
 
     dispatched_at = event_record.get("dispatched_at") or time.time()
     completed_at = event_record.get("completed_at") or time.time()
+    combined_for_event = copy.deepcopy(combined) if isinstance(combined, dict) else {}
+    compact_result_entries(
+        combined_for_event.get("results") or [],
+        delegation_id=str(delegation_id),
+    )
     evt = {
         "type": "async_delegation",
         "delegation_id": delegation_id,
@@ -488,9 +504,9 @@ def _finalize_batch(
         "is_batch": True,
         # The full per-task results list — the formatter renders a
         # consolidated multi-task block from this.
-        "results": combined.get("results") or [],
-        "error": combined.get("error"),
-        "total_duration_seconds": combined.get("total_duration_seconds"),
+        "results": combined_for_event.get("results") or [],
+        "error": combined_for_event.get("error"),
+        "total_duration_seconds": combined_for_event.get("total_duration_seconds"),
         "dispatched_at": dispatched_at,
         "completed_at": completed_at,
     }
@@ -500,7 +516,8 @@ def _finalize_batch(
         logger.error(
             "Async delegation batch %s: failed to enqueue completion event; "
             "result lost: %s",
-            delegation_id, exc,
+            delegation_id,
+            exc,
         )
 
 
@@ -525,9 +542,7 @@ def interrupt_all(reason: str = "shutdown") -> int:
     """
     count = 0
     with _records_lock:
-        targets = [
-            r for r in _records.values() if r.get("status") == "running"
-        ]
+        targets = [r for r in _records.values() if r.get("status") == "running"]
     for r in targets:
         fn = r.get("interrupt_fn")
         if callable(fn):
@@ -537,7 +552,8 @@ def interrupt_all(reason: str = "shutdown") -> int:
             except Exception as exc:
                 logger.debug(
                     "interrupt_all: %s interrupt failed: %s",
-                    r.get("delegation_id"), exc,
+                    r.get("delegation_id"),
+                    exc,
                 )
     if count:
         logger.info("Interrupted %d async delegation(s) (%s)", count, reason)
