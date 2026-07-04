@@ -488,3 +488,108 @@ def test_stream_upload_cleans_temp_on_cancellation(forced_files_client):
     # ... and no .upload temp file was left behind.
     leftovers = [p.name for p in target.parent.iterdir() if ".upload" in p.name]
     assert leftovers == [], f"temp upload files leaked on cancellation: {leftovers}"
+
+
+def test_env_and_credential_basenames_blocked(forced_files_client):
+    """Base guard: .env / .env.<suffix> / .envrc and the canonical Hermes
+    credential-store basenames (auth.json, config.yaml, google_token.json,
+    ...) must never be listed, read, or downloaded through managed-files."""
+    client, root = forced_files_client
+    root.mkdir(parents=True, exist_ok=True)
+
+    blocked = [
+        ".env",
+        ".env.local",
+        ".envrc",
+        "auth.json",
+        "config.yaml",
+        "google_token.json",
+        "bws_cache.json",
+    ]
+    for name in blocked:
+        (root / name).write_text("secret\n")
+
+    names = [
+        e["name"]
+        for e in client.get("/api/files", params={"path": str(root)}).json()["entries"]
+    ]
+    assert names == [], f"sensitive basenames leaked into listing: {names}"
+    for name in blocked:
+        p = root / name
+        assert (
+            client.get("/api/files/read", params={"path": str(p)}).status_code == 403
+        ), name
+        assert (
+            client.get("/api/files/download", params={"path": str(p)}).status_code
+            == 403
+        ), name
+
+
+def test_git_credentials_blocked(forced_files_client):
+    """Regression: .git-credentials (git's credential-store helper cache) is
+    blocked by agent.file_safety; the dashboard guard must cover it too."""
+    client, root = forced_files_client
+
+    root.mkdir(parents=True, exist_ok=True)
+    p = root / ".git-credentials"
+    p.write_text("https://user:token@github.com\n")
+
+    listing = client.get("/api/files", params={"path": str(root)})
+    assert ".git-credentials" not in [e["name"] for e in listing.json()["entries"]]
+    assert client.get("/api/files/read", params={"path": str(p)}).status_code == 403
+    assert client.get("/api/files/download", params={"path": str(p)}).status_code == 403
+
+
+def test_credential_dir_trees_blocked_on_subdir_descent(forced_files_client):
+    """Regression: mcp-tokens/ (live MCP OAuth tokens) and pairing/ are denied
+    as whole directory trees by both canonical guards. A basename-only check
+    would still expose their per-server files (e.g. ``mcp-tokens/github.json``)
+    once the browser descends into the subdir. The managed-files guard must
+    block any path with a credential-directory component."""
+    client, root = forced_files_client
+    root.mkdir(parents=True, exist_ok=True)
+
+    mcp_dir = root / "mcp-tokens"
+    mcp_dir.mkdir(parents=True, exist_ok=True)
+    mcp_file = mcp_dir / "github.json"
+    mcp_file.write_text('{"access_token": "***"}\n')
+
+    pairing_dir = root / "pairing"
+    pairing_dir.mkdir(parents=True, exist_ok=True)
+    pairing_file = pairing_dir / "device-abc"
+    pairing_file.write_text("PAIRING-SECRET\n")
+
+    root_names = [
+        e["name"]
+        for e in client.get("/api/files", params={"path": str(root)}).json()["entries"]
+    ]
+    assert "mcp-tokens" not in root_names
+    assert "pairing" not in root_names
+
+    for p in (mcp_file, pairing_file):
+        assert (
+            client.get("/api/files/read", params={"path": str(p)}).status_code == 403
+        ), str(p)
+        assert (
+            client.get("/api/files/download", params={"path": str(p)}).status_code
+            == 403
+        ), str(p)
+
+    mcp_listing = client.get("/api/files", params={"path": str(mcp_dir)})
+    assert [e["name"] for e in mcp_listing.json()["entries"]] == []
+
+
+def test_benign_subdir_file_still_browsable(forced_files_client):
+    """Positive control: the directory-component guard must NOT over-block a
+    benign subdir. A normal file under a normal subdir stays listable/readable."""
+    client, root = forced_files_client
+    root.mkdir(parents=True, exist_ok=True)
+
+    sub = root / "notes"
+    sub.mkdir(parents=True, exist_ok=True)
+    p = sub / "todo.txt"
+    p.write_text("buy milk\n")
+
+    listing = client.get("/api/files", params={"path": str(sub)})
+    assert "todo.txt" in [e["name"] for e in listing.json()["entries"]]
+    assert client.get("/api/files/read", params={"path": str(p)}).status_code == 200
