@@ -460,6 +460,21 @@ def compress_context(
         except Exception:
             pass
 
+    # Record a lightweight checkpoint against the active task (if any) so the
+    # file-backed Task Control Tower captures when context was compacted.
+    # Best-effort — must never block compression.
+    try:
+        from agent.task_control_tower import checkpoint_active_task
+
+        checkpoint_active_task(
+            "pre_compression",
+            approx_tokens=approx_tokens,
+            session_id=str(getattr(agent, "session_id", "") or ""),
+            gateway_session_key=str(getattr(agent, "_gateway_session_key", "") or ""),
+        )
+    except Exception:
+        pass
+
     try:
         compressed = agent.context_compressor.compress(messages, current_tokens=approx_tokens, focus_topic=focus_topic, force=force)
     except TypeError:

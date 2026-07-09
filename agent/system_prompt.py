@@ -420,6 +420,21 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
         if context_files_prompt:
             context_parts.append(context_files_prompt)
 
+    # Task Control Tower: compact L0-L3 task/lane state. Injected into the
+    # session-stable context tier so fresh or compacted sessions can resume from
+    # files; returns "" when there is no relevant lane/task state.
+    try:
+        from agent.task_control_tower import render_task_control_prompt
+
+        task_control_prompt = render_task_control_prompt(
+            gateway_session_key=getattr(agent, "_gateway_session_key", "") or None
+        )
+        if task_control_prompt:
+            context_parts.append(task_control_prompt)
+    except Exception:
+        # Task Control Tower must never block prompt assembly.
+        pass
+
     # ── Volatile tier (changes per session/turn — never cached) ───
     volatile_parts: List[str] = []
 
