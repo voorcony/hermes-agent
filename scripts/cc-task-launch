@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Launch Claude Code through cc-smart-notify in tmux.
+# No cron. No polling. No parent-agent context injection.
+# Usage:
+#   cc-task-launch <session-name> <workdir> <prompt-file> [task-name]
+# Example:
+#   cc-task-launch cc-tct /home/ubuntu/.hermes/hermes-agent /tmp/spec.md "Task Control Tower"
+set -euo pipefail
+SESSION=${1:?session name required}
+WORKDIR=${2:?workdir required}
+PROMPT=${3:?prompt file required}
+TASK_NAME=${4:-$SESSION}
+MODEL=${CC_TASK_MODEL:-claude-opus-4-8}
+MAX_TURNS=${CC_TASK_MAX_TURNS:-80}
+TARGET=${CC_NOTIFY_TARGET:-qqbot:067C0E2911CF6481AF479FA8B0AB62B9}
+LOG=${CC_TASK_LOG:-/tmp/${SESSION}.log}
+DONE=${CC_TASK_DONE:-/tmp/${SESSION}_done.txt}
+
+if [[ ! -d "$WORKDIR" ]]; then
+  echo "cc-task-launch: workdir not found: $WORKDIR" >&2
+  exit 2
+fi
+if [[ ! -f "$PROMPT" ]]; then
+  echo "cc-task-launch: prompt file not found: $PROMPT" >&2
+  exit 2
+fi
+
+tmux kill-session -t "$SESSION" 2>/dev/null || true
+tmux new-session -d -s "$SESSION" -x 220 -y 60
+# Avoid heredocs/inline prompt quoting. Prompt is piped from file.
+tmux send-keys -t "$SESSION" "cd $(printf '%q' "$WORKDIR") && cat $(printf '%q' "$PROMPT") | CC_NOTIFY_TARGET=$(printf '%q' "$TARGET") /home/ubuntu/bin/cc-smart-notify --name $(printf '%q' "$TASK_NAME") --log $(printf '%q' "$LOG") --done-file $(printf '%q' "$DONE") -- --model $(printf '%q' "$MODEL") --dangerously-skip-permissions -p - --max-turns $(printf '%q' "$MAX_TURNS")" Enter
+
+echo "launched session=$SESSION log=$LOG done=$DONE target=$TARGET"

@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Run Claude Code/cc-smart and send one direct Hermes notification on exit.
+
+This wrapper is intentionally outside the parent agent loop: it does not call an
+LLM, does not create a cron job, and does not inject anything into the parent
+conversation context.  It is designed for long Claude Code jobs: the child owns
+its transcript/log, and Hermes receives exactly one direct platform message on
+success or failure.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Iterable
+
+DEFAULT_TARGET = "qqbot:067C0E2911CF6481AF479FA8B0AB62B9"
+DEFAULT_CC = "/home/ubuntu/bin/cc-smart"
+DEFAULT_HERMES = "/home/ubuntu/.hermes/hermes-agent/venv/bin/python -m hermes_cli.main"
+REQUEST_RE = re.compile(
+    r"^(?:ACTION_REQUEST|HERMES_REQUEST|REQUEST_HERMES)\s*:\s*(.+)$", re.I
+)
+SECRET_RE = re.compile(
+    r"(?i)(api[_-]?key|token|secret|password|authorization|bearer)\s*[:=]\s*\S+"
+)
+
+
+def slug(text: str) -> str:
+    """Return a filesystem-safe short slug."""
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "-", text.strip()).strip("-")
+    return cleaned[:60] or "claude-code-task"
+
+
+def redact(text: str) -> str:
+    """Redact obvious secrets before putting log snippets into notifications."""
+    return SECRET_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", text)
+
+
+def tail(path: Path, max_chars: int = 1800) -> str:
+    """Read a bounded tail from a text log."""
+    if not path.exists():
+        return ""
+    try:
+        data = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    data = redact(data)
+    if len(data) <= max_chars:
+        return data.strip()
+    text_tail = data[-max_chars:]
+    newline = text_tail.find("\n")
+    if newline != -1:
+        text_tail = text_tail[newline + 1 :]
+    return ("…\n" + text_tail).strip()
+
+
+def extract_requests(paths: Iterable[Path]) -> list[str]:
+    """Extract ACTION_REQUEST/HERMES_REQUEST lines from result/log files."""
+    requests: list[str] = []
+    for path in paths:
+        if not path or not path.exists():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            match = REQUEST_RE.match(line.strip())
+            if match:
+                item = redact(match.group(1).strip())
+                if item and item not in requests:
+                    requests.append(item[:500])
+    return requests[:5]
+
+
+def send_message(target: str, message: str, hermes_cmd: str) -> int:
+    """Send one direct Hermes message without cron auto-delivery suppression."""
+    env = os.environ.copy()
+    for key in (
+        "HERMES_CRON_AUTO_DELIVER_CHAT_ID",
+        "HERMES_CRON_AUTO_DELIVER_PLATFORM",
+        "HERMES_CRON_SESSION",
+    ):
+        env.pop(key, None)
+    cmd = [*shlex.split(hermes_cmd), "send", "--to", target, message]
+    try:
+        proc = subprocess.run(
+            cmd,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=env,
+            timeout=60,
+        )
+    except Exception as exc:  # pragma: no cover - subprocess failure is OS-specific
+        print(f"[cc-smart-notify] send failed: {exc}", file=sys.stderr)
+        return 1
+    if proc.returncode != 0:
+        print(proc.stdout, file=sys.stderr, end="")
+    return proc.returncode
+
+
+def build_message(
+    *,
+    name: str,
+    code: int,
+    elapsed: float,
+    log_path: Path,
+    done_file: Path | None,
+    requests: list[str],
+    include_tail: bool,
+) -> str:
+    """Build the short user-facing completion notification."""
+    ok = code == 0
+    icon = "✅" if ok else "❌"
+    status = "完成" if ok else "失败"
+    lines = [
+        f"{icon} Claude Code 任务{status}: {name}",
+        f"退出码: {code} · 耗时: {elapsed:.0f}s",
+        f"日志: {log_path}",
+    ]
+    if done_file and done_file.exists():
+        lines.append(f"结果文件: {done_file}")
+    if requests:
+        lines.append("")
+        lines.append("请求 Hermes 主控处理:")
+        for item in requests:
+            lines.append(f"- {item}")
+    if include_tail and not ok:
+        log_tail = tail(log_path, 1200)
+        if log_tail:
+            lines.append("")
+            lines.append("失败日志尾部:")
+            lines.append(log_tail)
+    lines.append("")
+    lines.append("这条是直发通知，不进入主会话上下文。")
+    return "\n".join(lines)
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    """Parse wrapper arguments and leave the remaining argv for cc-smart."""
+    parser = argparse.ArgumentParser(
+        description="Run cc-smart and direct-notify on exit"
+    )
+    parser.add_argument("--name", default="Claude Code task", help="Human task name")
+    parser.add_argument(
+        "--to",
+        default=os.getenv("CC_NOTIFY_TARGET", DEFAULT_TARGET),
+        help="Hermes send target",
+    )
+    parser.add_argument(
+        "--log", default="", help="Log path; default /tmp/cc_<slug>_<ts>.log"
+    )
+    parser.add_argument(
+        "--done-file",
+        default="",
+        help="Optional result file to scan for ACTION_REQUEST lines",
+    )
+    parser.add_argument(
+        "--cc",
+        default=os.getenv("CC_SMART_BIN", DEFAULT_CC),
+        help="cc-smart/claude executable",
+    )
+    parser.add_argument(
+        "--hermes",
+        default=os.getenv("HERMES_SEND_CMD", DEFAULT_HERMES),
+        help="Hermes CLI command prefix",
+    )
+    parser.add_argument(
+        "--include-success-tail",
+        action="store_true",
+        help="Include log tail even on success",
+    )
+    parser.add_argument(
+        "cc_args",
+        nargs=argparse.REMAINDER,
+        help="Arguments after -- are passed to cc-smart",
+    )
+    args = parser.parse_args(argv)
+    if args.cc_args and args.cc_args[0] == "--":
+        args.cc_args = args.cc_args[1:]
+    if not args.cc_args:
+        parser.error("missing Claude Code arguments after --")
+    return args
+
+
+def run(argv: list[str] | None = None) -> int:
+    """Run the child command, tee output to a log, and notify on exit."""
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    started = time.time()
+    timestamp = time.strftime("%Y%m%d-%H%M%S")
+    log_path = Path(args.log or f"/tmp/cc_{slug(args.name)}_{timestamp}.log")
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    done_file = Path(args.done_file) if args.done_file else None
+
+    child_cmd = [args.cc, *args.cc_args]
+    stdin_data = None if sys.stdin.isatty() else sys.stdin.read()
+
+    with log_path.open("w", encoding="utf-8", errors="replace") as log:
+        log.write(f"[cc-smart-notify] start {time.strftime('%F %T')}\n")
+        log.write(f"[cc-smart-notify] cwd {Path.cwd()}\n")
+        log.write(
+            f"[cc-smart-notify] cmd {' '.join(shlex.quote(x) for x in child_cmd)}\n\n"
+        )
+        log.flush()
+        proc = subprocess.Popen(
+            child_cmd,
+            stdin=subprocess.PIPE if stdin_data is not None else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            env=os.environ.copy(),
+        )
+        if stdin_data is not None and proc.stdin is not None:
+            proc.stdin.write(stdin_data)
+            proc.stdin.close()
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            log.write(line)
+            log.flush()
+        code = proc.wait()
+        elapsed = time.time() - started
+        log.write(f"\n[cc-smart-notify] exit_code={code} elapsed={elapsed:.1f}s\n")
+        log.flush()
+
+    requests = extract_requests([p for p in (done_file, log_path) if p is not None])
+    message = build_message(
+        name=args.name,
+        code=code,
+        elapsed=time.time() - started,
+        log_path=log_path,
+        done_file=done_file,
+        requests=requests,
+        include_tail=args.include_success_tail or code != 0,
+    )
+    send_code = send_message(args.to, message, args.hermes)
+    if send_code != 0:
+        with log_path.open("a", encoding="utf-8", errors="replace") as log:
+            log.write(f"[cc-smart-notify] notification_failed={send_code}\n")
+    return code
+
+
+def main() -> None:
+    """CLI entrypoint."""
+    raise SystemExit(run())
+
+
+if __name__ == "__main__":
+    main()
