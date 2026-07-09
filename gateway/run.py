@@ -4732,7 +4732,7 @@ class GatewayRunner(
         running_agent = self._running_agents.get(session_key)
 
         effective_mode = self._busy_input_mode
-        busy_text_mode = getattr(self, "_busy_text_mode", "queue")
+        busy_text_mode = getattr(self, "_busy_text_mode", effective_mode)
         text_queue_only = (
             event.message_type == MessageType.TEXT
             and busy_text_mode == "queue"

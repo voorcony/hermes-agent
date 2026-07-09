@@ -22,10 +22,10 @@ from hermes_constants import get_hermes_home
 
 logger = logging.getLogger(__name__)
 
-_MAX_TAIL_MESSAGES = 8
-_MAX_CONTENT_CHARS = 800
-_MAX_PROMPT_CHARS = 4_000
-_MAX_TOOL_SUMMARY_CHARS = 240
+_MAX_TAIL_MESSAGES = 6
+_MAX_CONTENT_CHARS = 500
+_MAX_PROMPT_CHARS = 1_200
+_MAX_TOOL_SUMMARY_CHARS = 160
 _SECRET_ASSIGNMENT_RE = re.compile(
     r"(?i)\b([A-Z0-9_]*(?:API[_-]?KEY|TOKEN|SECRET|PASSWORD|PASS|CREDENTIAL|PRIVATE[_-]?KEY)[A-Z0-9_]*)\s*[:=]\s*([^\s\n]+)"
 )
@@ -168,24 +168,55 @@ def _render_markdown(payload: dict[str, Any]) -> str:
 
 
 def load_latest_context_handoff_prompt(*, max_chars: int = _MAX_PROMPT_CHARS) -> str:
-    """Return the latest handoff markdown block for prompt injection, if present."""
+    """Return a compact latest-handoff prompt block, if present.
+
+    The injected block is deliberately tiny: it is added to every fresh session,
+    so replaying a long previous-session tail would recreate context pressure and
+    can misattribute the new task to stale work.  The full recoverable payload
+    remains on disk in ``handoffs/latest.json`` for manual inspection.
+    """
     try:
-        path = get_hermes_home() / "handoffs" / "latest.md"
-        if not path.is_file():
+        root = get_hermes_home() / "handoffs"
+        json_path = root / "latest.json"
+        md_path = root / "latest.md"
+        if json_path.is_file():
+            payload = json.loads(json_path.read_text(encoding="utf-8", errors="replace"))
+            lines = [
+                "# Previous-session handoff",
+                "",
+                "A local compression handoff exists. Treat it as recovery context, not the task definition. The user's live message wins; verify live git / PR / CI / deployment state before acting.",
+                "",
+                f"- Reason: `{payload.get('reason') or 'unknown'}`",
+                f"- Session: `{payload.get('session_id') or 'unknown'}`",
+                f"- Created: `{payload.get('created_at') or 'unknown'}`",
+            ]
+            if payload.get("focus_topic"):
+                lines.append(f"- Focus: `{payload.get('focus_topic')}`")
+            if payload.get("error"):
+                lines.append(f"- Error: `{payload.get('error')}`")
+            lines.append("")
+            lines.append(
+                "Full handoff files: `$HERMES_HOME/handoffs/latest.json` and "
+                "`latest.md`. Read them only if the live user request actually "
+                "asks to continue that work."
+            )
+            content = "\n".join(lines)
+        elif md_path.is_file():
+            raw = md_path.read_text(encoding="utf-8", errors="replace").strip()
+            content = (
+                "# Previous-session handoff\n\n"
+                "A local compression handoff exists. Treat it as recovery context, "
+                "not the task definition. The user's live message wins; verify live "
+                "git / PR / CI / deployment state before acting.\n\n"
+                f"{raw}"
+            )
+        else:
             return ""
-        content = path.read_text(encoding="utf-8", errors="replace").strip()
         if not content:
             return ""
         if len(content) > max_chars:
             content = content[:max_chars] + "\n…[handoff truncated]"
-        return (
-            "# Previous-session handoff\n\n"
-            "A local compression handoff exists from a previous session. Treat it "
-            "as recovery context, not as proof of completion. Before continuing "
-            "work from it, verify current git / PR / CI / deployment state with "
-            "tools. Do not trust lossy compression summaries alone.\n\n"
-            f"{content}"
-        )
+        return content
     except Exception as exc:
         logger.debug("latest context handoff load failed: %s", exc)
         return ""

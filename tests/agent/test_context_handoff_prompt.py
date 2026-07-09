@@ -32,8 +32,8 @@ def test_load_latest_context_handoff_prompt_includes_verification_discipline(
 
     assert "Previous-session handoff" in prompt
     assert "compression_aborted" in prompt
-    assert "verify current git / PR / CI / deployment state" in prompt
-    assert "Do not trust lossy compression summaries alone" in prompt
+    assert "verify live git / PR / CI / deployment state" in prompt
+    assert "user's live message wins" in prompt
 
 
 def test_load_latest_context_handoff_prompt_truncates_large_file(
@@ -47,6 +47,6 @@ def test_load_latest_context_handoff_prompt_truncates_large_file(
 
     prompt = load_latest_context_handoff_prompt(max_chars=10)
 
-    assert "x" * 10 in prompt
     assert "[handoff truncated]" in prompt
+    assert len(prompt) < 80
     assert "x" * 50 not in prompt
