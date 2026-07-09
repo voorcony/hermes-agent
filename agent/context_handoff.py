@@ -167,40 +167,66 @@ def _render_markdown(payload: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def load_latest_context_handoff_prompt(*, max_chars: int = _MAX_PROMPT_CHARS) -> str:
-    """Return a compact latest-handoff prompt block, if present.
+def load_latest_context_handoff_prompt(
+    *,
+    max_chars: int = _MAX_PROMPT_CHARS,
+    gateway_session_key: str | None = None,
+) -> str:
+    """Return a compact latest-handoff prompt block for the same conversation lane.
 
-    The injected block is deliberately tiny: it is added to every fresh session,
-    so replaying a long previous-session tail would recreate context pressure and
-    can misattribute the new task to stale work.  The full recoverable payload
-    remains on disk in ``handoffs/latest.json`` for manual inspection.
+    The handoff describes the previous *conversation lineage*, not a fixed task
+    id.  When ``gateway_session_key`` is provided, only a handoff written by the
+    same gateway lane is treated as resumable context.  A handoff from another
+    lane is surfaced only as a file pointer so a new session cannot accidentally
+    continue the wrong QQ/Telegram/Discord discussion.
     """
     try:
         root = get_hermes_home() / "handoffs"
         json_path = root / "latest.json"
         md_path = root / "latest.md"
         if json_path.is_file():
-            payload = json.loads(json_path.read_text(encoding="utf-8", errors="replace"))
-            lines = [
-                "# Previous-session handoff",
-                "",
-                "A local compression handoff exists. Treat it as recovery context, not the task definition. The user's live message wins; verify live git / PR / CI / deployment state before acting.",
-                "",
-                f"- Reason: `{payload.get('reason') or 'unknown'}`",
-                f"- Session: `{payload.get('session_id') or 'unknown'}`",
-                f"- Created: `{payload.get('created_at') or 'unknown'}`",
-            ]
-            if payload.get("focus_topic"):
-                lines.append(f"- Focus: `{payload.get('focus_topic')}`")
-            if payload.get("error"):
-                lines.append(f"- Error: `{payload.get('error')}`")
-            lines.append("")
-            lines.append(
-                "Full handoff files: `$HERMES_HOME/handoffs/latest.json` and "
-                "`latest.md`. Read them only if the live user request actually "
-                "asks to continue that work."
+            payload = json.loads(
+                json_path.read_text(encoding="utf-8", errors="replace")
             )
-            content = "\n".join(lines)
+            payload_lane = str(payload.get("gateway_session_key") or "")
+            requested_lane = str(gateway_session_key or "")
+            if requested_lane and payload_lane and payload_lane != requested_lane:
+                content = "\n".join([
+                    "# Previous-session handoff (different conversation lane)",
+                    "",
+                    "A local compression handoff exists, but it belongs to a different gateway session key. Do not auto-resume it for this conversation.",
+                    "",
+                    f"- Handoff session: `{payload.get('session_id') or 'unknown'}`",
+                    f"- Handoff lane: `{payload_lane}`",
+                    f"- Current lane: `{requested_lane}`",
+                    "",
+                    "Full handoff files: `$HERMES_HOME/handoffs/latest.json` and `latest.md`. Read them only if the user explicitly asks for that other conversation.",
+                ])
+            else:
+                lines = [
+                    "# Previous-session handoff",
+                    "",
+                    "A local compression handoff exists. Treat it as recovery context, not the task definition. The user's live message wins; verify live git / PR / CI / deployment state before acting.",
+                    "",
+                    f"- Reason: `{payload.get('reason') or 'unknown'}`",
+                    f"- Session: `{payload.get('session_id') or 'unknown'}`",
+                    f"- Created: `{payload.get('created_at') or 'unknown'}`",
+                ]
+                if payload.get("gateway_session_key"):
+                    lines.append(f"- Lane: `{payload.get('gateway_session_key')}`")
+                if payload.get("turn_id"):
+                    lines.append(f"- Turn: `{payload.get('turn_id')}`")
+                if payload.get("focus_topic"):
+                    lines.append(f"- Focus: `{payload.get('focus_topic')}`")
+                if payload.get("error"):
+                    lines.append(f"- Error: `{payload.get('error')}`")
+                lines.append("")
+                lines.append(
+                    "Full handoff files: `$HERMES_HOME/handoffs/latest.json` and "
+                    "`latest.md`. Read them only if the live user request actually "
+                    "asks to continue that work."
+                )
+                content = "\n".join(lines)
         elif md_path.is_file():
             raw = md_path.read_text(encoding="utf-8", errors="replace").strip()
             content = (

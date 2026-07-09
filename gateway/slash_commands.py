@@ -458,6 +458,119 @@ class GatewaySlashCommandsMixin:
             output = output[:3800] + "\n" + t("gateway.kanban.truncated_suffix")
         return output or t("gateway.kanban.no_output")
 
+    async def _handle_task_command(self, event: MessageEvent) -> str:
+        """Handle /task — inspect and manage the Task Control Tower."""
+        from agent import task_control_tower as tct
+
+        args = event.get_command_args().strip()
+        parts = args.split(maxsplit=1)
+        sub = parts[0].lower() if parts else "status"
+        rest = parts[1].strip() if len(parts) > 1 else ""
+
+        def _lane_key() -> str:
+            try:
+                return self._session_key_for_source(event.source)
+            except Exception:
+                return ""
+
+        def _note_lane(state: dict | None, *, topic: str = "") -> None:
+            if not state:
+                return
+            try:
+                project_id = str(state.get("project_id") or "") or None
+                summary = str(
+                    state.get("objective")
+                    or state.get("summary")
+                    or state.get("title")
+                    or ""
+                )
+                tct.update_conversation_lane(
+                    _lane_key(),
+                    task_id=str(state.get("task_id") or ""),
+                    project_id=project_id,
+                    topic=topic or str(state.get("title") or ""),
+                    summary=summary,
+                )
+            except Exception:
+                pass
+
+        def _fmt(state: dict) -> str:
+            lines = [f"📋 **{state.get('title')}**", f"`{state.get('task_id')}`"]
+            if state.get("status"):
+                lines.append(f"状态：{state.get('status')}")
+            if state.get("objective"):
+                lines.append(f"目标：{state.get('objective')}")
+            if state.get("next_step"):
+                lines.append(f"下一步：{state.get('next_step')}")
+            acc = state.get("acceptance") or []
+            if acc:
+                lines.append("验收：" + "；".join(str(a) for a in acc[:4]))
+            arts = state.get("artifacts") or []
+            if arts:
+                lines.append(f"证据：{len(arts)} 个 artifact")
+            evs = state.get("events") or []
+            if evs:
+                last = evs[-1]
+                lines.append(f"最近：[{last.get('type')}] {last.get('message')}")
+            return "\n".join(lines)
+
+        try:
+            if sub in {"status", "", "show"}:
+                latest = tct.load_latest_active_task()
+                if not latest:
+                    return "🗒️ 当前没有活跃任务。用 `/task note <text>` 或本体创建任务后再查看。"
+                _note_lane(latest, topic="/task status")
+                return "🗼 **任务控制塔** — 当前任务\n\n" + _fmt(latest)
+
+            if sub in {"list", "ls"}:
+                states = tct.list_active_tasks()
+                if not states:
+                    return "🗒️ 当前没有活跃任务。"
+                states.sort(key=lambda s: str(s.get("updated_at") or ""), reverse=True)
+                lines = [f"🗼 **活跃任务（{len(states)}）**", ""]
+                for s in states[:20]:
+                    lines.append(f"• `{s.get('task_id')}` — {s.get('title')}")
+                return "\n".join(lines)
+
+            if sub == "resume":
+                state = (
+                    tct.load_task_state(rest) if rest else tct.load_latest_active_task()
+                )
+                if not state:
+                    return f"❓ 未找到任务：{rest or '(最近活跃)'}"
+                _note_lane(state, topic="/task resume")
+                return "▶️ **恢复任务** — 先核实 git/文件状态再继续\n\n" + _fmt(state)
+
+            if sub == "done":
+                task_id = rest
+                if not task_id:
+                    latest = tct.load_latest_active_task()
+                    if not latest:
+                        return "🗒️ 当前没有活跃任务可完成。"
+                    task_id = str(latest.get("task_id"))
+                try:
+                    state = tct.complete_task(task_id)
+                except KeyError:
+                    return f"❓ 未找到活跃任务：{task_id}"
+                _note_lane(state, topic="/task done")
+                return f"✅ 已完成并归档任务 `{state.get('task_id')}`（移入 completed/）。"
+
+            if sub == "note":
+                if not rest:
+                    return "用法：`/task note <文本>`"
+                latest = tct.load_latest_active_task()
+                if not latest:
+                    return "🗒️ 当前没有活跃任务，无法追加备注。"
+                task_id = str(latest.get("task_id"))
+                updated = tct.append_task_event(task_id, "note", rest)
+                _note_lane(updated, topic=rest[:80])
+                return f"📝 已记录到任务 `{task_id}`。"
+
+            return "用法：`/task [status|list|resume [id]|done [id]|note <text>]`"
+        except Exception as exc:  # pragma: no cover - defensive gateway guard
+            logger.warning("/task command failed: %s", exc)
+            return f"⚠️ /task 处理失败：{exc}"
+
     async def _handle_status_command(self, event: MessageEvent) -> str:
         """Handle /status command."""
         from gateway.run import _AGENT_PENDING_SENTINEL, _load_gateway_config, _resolve_gateway_model

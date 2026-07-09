@@ -444,7 +444,27 @@ def build_system_prompt_parts(
         if context_files_prompt:
             context_parts.append(context_files_prompt)
 
-    handoff_prompt = load_latest_context_handoff_prompt()
+    # Task Control Tower (L0–L3 task memory).  Injected here alongside the
+    # handoff block because both are fresh/session context recovered from
+    # durable file state — not per-turn data — so they don't threaten prompt
+    # caching.  This is the primary recovery entry point: it summarizes the
+    # latest active task so a fresh session (or one whose context was
+    # compressed) can resume from files.  Returns "" when no task is active.
+    try:
+        from agent.task_control_tower import render_task_control_prompt
+
+        task_control_prompt = render_task_control_prompt(
+            gateway_session_key=getattr(agent, "_gateway_session_key", "") or None
+        )
+        if task_control_prompt:
+            context_parts.append(task_control_prompt)
+    except Exception:
+        # Task control tower must never block prompt assembly.
+        pass
+
+    handoff_prompt = load_latest_context_handoff_prompt(
+        gateway_session_key=getattr(agent, "_gateway_session_key", None)
+    )
     if handoff_prompt:
         context_parts.append(handoff_prompt)
 

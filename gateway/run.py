@@ -8906,6 +8906,9 @@ class GatewayRunner(
         if canonical == "status":
             return await self._handle_status_command(event)
 
+        if canonical == "task":
+            return await self._handle_task_command(event)
+
         if canonical == "agents":
             return await self._handle_agents_command(event)
 
